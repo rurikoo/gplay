@@ -35,7 +35,7 @@ googleplay-protobuf = { version = "3", path = "../googleplay-protobuf" }
 prost = "0.14"
 
 [dev-dependencies]
-tokio = { version = "1", features = [
+tokio = { version = "=1.54.2", features = [
   "macros",
   "rt-multi-thread",
   "net",
