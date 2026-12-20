@@ -14,7 +14,7 @@ Documentation for this crate can be found on [docs.rs](https://docs.rs/gpapi/).
 
 ## Todo
 
-This inludes some subset, but not all, of the Google Play API library. Some of the functionality  is missing, such as browsing and searching for packages.
+This includes some subset, but not all, of the Google Play API library. Some of the functionality is missing, such as browsing and searching for packages.
 
 ## Credits
 
