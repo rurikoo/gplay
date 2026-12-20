@@ -6,7 +6,7 @@ build = "build.rs"
 license = "MIT"
 edition = "2021"
 description = "The automatically generated types derived from the Google Play Protobuf specification."
-repository = "https://github.com/EFForg/rs-google-play/tree/master/googleplay-protobuf"
+repository = "https://github.com/rurikoo/gplay/tree/master/googleplay-protobuf"
 
 [dependencies]
 prost = "0.14"

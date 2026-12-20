@@ -10,27 +10,34 @@ homepage = "https://github.com/rurikoo/gplay/tree/master/gpapi"
 repository = "https://github.com/rurikoo/gplay/tree/master/gpapi"
 
 [lib]
-doctest = false
 path = "src/lib.rs"
 
 [dependencies]
-prost = "0.14"
-reqwest = { version = "0.13", features = ["native-tls-no-alpn"] }
+base64 = "0.23"
 bytes = "1"
-googleplay-protobuf = "3"
-wincode = { version = "0.6.3", features = ["derive"] }
-futures = "0.3"
-tokio-dl-stream-to-disk = "1"
-serde = { version = "1", features = ["derive"] }
 configparser = "3"
+futures-util = "0.3"
+googleplay-protobuf = { version = "3", path = "../googleplay-protobuf" }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = [
+  "native-tls-no-alpn",
+  "stream",
+  "system-proxy",
+] }
+sha1 = "0.11"
+sha2 = "0.11"
+tokio = { version = "1", features = ["fs", "io-util"] }
+url = "2"
 
 [build-dependencies]
-googleplay-protobuf = "3"
-prost = "0.14"
-wincode = { version = "0.6.3", features = ["derive"] }
 configparser = "3"
-serde = { version = "1", features = ["derive"] }
-bytes = "1"
+googleplay-protobuf = { version = "3", path = "../googleplay-protobuf" }
+prost = "0.14"
 
 [dev-dependencies]
-tokio = { version = "=1.54.2", features = ["full"] }
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "io-util",
+] }
