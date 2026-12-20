@@ -24,7 +24,9 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use super::*;
-use crate::download::{hash_matches, validate_path_segment};
+use crate::download::{
+    build_cookie_header, hash_matches, validate_download_url, validate_path_segment,
+};
 
 fn assert_send<T: Send>() {}
 fn assert_send_sync<T: Send + Sync>() {}
@@ -277,7 +279,7 @@ fn custom_device_properties_file_validation_and_parsing() {
 fn debug_redacts_secrets() {
     let mut api = Gpapi::new("px_9a", "user@example.com").unwrap();
     api.set_aas_token("aas_et/SECRET_AAS_VALUE");
-    api.tos_token = Some(String::from("SECRET_TOS_VALUE"));
+    api.tos_state = TosState::Required(String::from("SECRET_TOS_VALUE"));
     api.dfe_cookie = Some(String::from("SECRET_COOKIE_VALUE"));
 
     let dbg = format!("{api:?}");
@@ -289,6 +291,31 @@ fn debug_redacts_secrets() {
     api.set_auth_token("ya29.SECRET_AUTH_VALUE");
     let dbg2 = format!("{api:?}");
     assert!(!dbg2.contains("SECRET_AUTH_VALUE"));
+
+    let info = DownloadInfo {
+        main_apk: None,
+        splits: Vec::new(),
+        additional_files: Vec::new(),
+        dex_metadata: None,
+        auth_cookies: vec![(String::from("MarketDA"), String::from("SECRET_DL_COOKIE"))],
+    };
+    let dbg_info = format!("{info:?}");
+    assert!(dbg_info.contains("MarketDA"));
+    assert!(dbg_info.contains("[REDACTED]"));
+    assert!(!dbg_info.contains("SECRET_DL_COOKIE"));
+}
+
+#[test]
+fn download_cookies_require_https_and_mark_header_sensitive() {
+    let header = build_cookie_header(&[(String::from("MarketDA"), String::from("tok"))])
+        .unwrap()
+        .unwrap();
+    assert!(header.is_sensitive());
+
+    let err = validate_download_url("http://cdn.example.com/app.apk", true).unwrap_err();
+    assert!(matches!(err.kind(), GpapiErrorKind::InvalidResponse));
+    assert!(validate_download_url("https://cdn.example.com/app.apk", true).is_ok());
+    assert!(validate_download_url("http://127.0.0.1/app.apk", false).is_ok());
 }
 
 #[test]
@@ -471,9 +498,11 @@ async fn login_aas_flow_sends_valid_timestamp_post_body_and_refreshes_token() {
 }
 
 #[tokio::test]
-async fn tos_flow_accepts_and_fetches_dfe_cookie() {
+async fn tos_flow_accepts_and_retries_toc_without_replaying_accept() {
     let toc_calls = Arc::new(AtomicUsize::new(0));
     let toc_calls_bg = Arc::clone(&toc_calls);
+    let accept_calls = Arc::new(AtomicUsize::new(0));
+    let accept_calls_bg = Arc::clone(&accept_calls);
 
     let (base_url, _captured, handle) = spawn_mock_server(move |req| match req.target.as_str() {
         "/checkin" => MockResponse::ok(
@@ -497,6 +526,9 @@ async fn tos_flow_accepts_and_fetches_dfe_cookie() {
         ),
         "/fdfe/toc" => {
             let n = toc_calls_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                return MockResponse::status(500, b"transient toc failure");
+            }
             let toc = if n == 0 {
                 TocResponse {
                     tos_token: Some("tos+tok=1".into()),
@@ -521,6 +553,7 @@ async fn tos_flow_accepts_and_fetches_dfe_cookie() {
             )
         }
         "/fdfe/acceptTos" => {
+            accept_calls_bg.fetch_add(1, Ordering::SeqCst);
             assert_eq!(
                 req.headers.get("content-type").map(String::as_str),
                 Some("application/x-www-form-urlencoded")
@@ -548,9 +581,17 @@ async fn tos_flow_accepts_and_fetches_dfe_cookie() {
     let err = api.login().await.unwrap_err();
     assert!(matches!(err.kind(), GpapiErrorKind::TermsOfService));
 
+    let err_toc = api.accept_tos().await.unwrap_err();
+    assert!(matches!(
+        err_toc.kind(),
+        GpapiErrorKind::HttpStatus { status: 500, .. }
+    ));
+    assert!(matches!(api.tos_state, TosState::AcceptedPendingToc));
+
     api.accept_tos().await.unwrap();
+    assert_eq!(accept_calls.load(Ordering::SeqCst), 1);
     assert_eq!(api.dfe_cookie.as_deref(), Some("fresh-dfe-cookie"));
-    assert!(api.tos_token.is_none());
+    assert!(matches!(api.tos_state, TosState::None));
     handle.abort();
 }
 
@@ -690,6 +731,7 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
                 } else if req.target.starts_with("/fdfe/delivery?") {
                     let is_bad_hash = req.target.contains("doc=com.bad.hash");
                     let is_traversal = req.target.contains("doc=com.bad.split");
+                    let is_http_cookie = req.target.contains("doc=com.http.cookie");
                     let split_name = if is_traversal {
                         "../../escape"
                     } else {
@@ -699,6 +741,14 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
                         URL_SAFE_NO_PAD.encode(Sha256::digest(b"WRONG"))
                     } else {
                         main_sha256
+                    };
+                    let auth_cookies = if is_http_cookie {
+                        vec![HttpCookie {
+                            name: Some("MarketDA".into()),
+                            value: Some("secret_cookie".into()),
+                        }]
+                    } else {
+                        Vec::new()
                     };
                     MockResponse::ok(
                         ResponseWrapper {
@@ -735,10 +785,7 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
                                                 "{base_for_handler}/cdn/dm"
                                             )),
                                         }),
-                                        download_auth_cookie: vec![HttpCookie {
-                                            name: Some("MarketDA".into()),
-                                            value: Some("secret_cookie".into()),
-                                        }],
+                                        download_auth_cookie: auth_cookies,
                                         ..Default::default()
                                     }),
                                 }),
@@ -749,10 +796,7 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
                         .encode_to_vec(),
                     )
                 } else if req.target.starts_with("/cdn/") {
-                    assert_eq!(
-                        req.headers.get("cookie").map(String::as_str),
-                        Some("MarketDA=secret_cookie")
-                    );
+                    assert!(!req.headers.contains_key("cookie"));
                     match req.target.as_str() {
                         "/cdn/main" => MockResponse::ok(main_c),
                         "/cdn/split" => MockResponse::ok(split_c),
@@ -844,6 +888,22 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
     assert!(matches!(err_split.kind(), GpapiErrorKind::InvalidPath(_)));
     assert!(!dst.join("com.bad.split").exists());
 
+    let err_http_cookie = api
+        .download(
+            "com.http.cookie",
+            Some(10),
+            DownloadOptions::default(),
+            &dst,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_http_cookie.kind(),
+        GpapiErrorKind::InvalidResponse
+    ));
+    assert!(!dst.join("com.http.cookie").exists());
+
     let err_pkg = api
         .download(
             "../escape",
@@ -855,6 +915,92 @@ async fn download_streams_with_cookies_checksums_progress_and_atomic_cleanup() {
         .await
         .unwrap_err();
     assert!(matches!(err_pkg.kind(), GpapiErrorKind::InvalidPath(_)));
+
+    let _ = fs::remove_dir_all(&dst);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn concurrent_single_file_downloads_use_isolated_staging_files() {
+    let payload_a = vec![b'A'; 128 * 1024];
+    let payload_b = vec![b'B'; 128 * 1024];
+    let sha_a = URL_SAFE_NO_PAD.encode(Sha256::digest(&payload_a));
+    let sha_b = URL_SAFE_NO_PAD.encode(Sha256::digest(&payload_b));
+
+    let p_a = payload_a.clone();
+    let p_b = payload_b.clone();
+    let (base_url, _captured, handle) = spawn_mock_server(move |req| match req.target.as_str() {
+        "/a.apk" => MockResponse::ok(p_a.clone()),
+        "/b.apk" => MockResponse::ok(p_b.clone()),
+        _ => MockResponse::status(404, b"missing"),
+    })
+    .await;
+
+    let client = reqwest::Client::builder().build().unwrap();
+    let dst = temp_test_dir("concurrent_dl");
+    let info_a = DownloadInfo {
+        main_apk: Some(DownloadFile {
+            name: String::from("com.race.app.apk"),
+            url: format!("{base_url}a.apk"),
+            sha256: Some(sha_a),
+            sha1: None,
+            size: Some(payload_a.len() as u64),
+        }),
+        splits: Vec::new(),
+        additional_files: Vec::new(),
+        dex_metadata: None,
+        auth_cookies: Vec::new(),
+    };
+    let info_b = DownloadInfo {
+        main_apk: Some(DownloadFile {
+            name: String::from("com.race.app.apk"),
+            url: format!("{base_url}b.apk"),
+            sha256: Some(sha_b),
+            sha1: None,
+            size: Some(payload_b.len() as u64),
+        }),
+        splits: Vec::new(),
+        additional_files: Vec::new(),
+        dex_metadata: None,
+        auth_cookies: Vec::new(),
+    };
+
+    let (res_a, res_b) = tokio::join!(
+        crate::download::download_package(
+            &client,
+            "com.race.app",
+            info_a,
+            DownloadOptions::default(),
+            &dst,
+            None,
+        ),
+        crate::download::download_package(
+            &client,
+            "com.race.app",
+            info_b,
+            DownloadOptions::default(),
+            &dst,
+            None,
+        ),
+    );
+
+    let (ok_count, exists_count) = [res_a, res_b]
+        .into_iter()
+        .fold((0, 0), |(ok, ex), r| match r {
+            Ok(()) => (ok + 1, ex),
+            Err(e) if matches!(e.kind(), GpapiErrorKind::FileExists) => (ok, ex + 1),
+            Err(e) => panic!("unexpected error: {e}"),
+        });
+    assert_eq!(ok_count, 1);
+    assert_eq!(exists_count, 1);
+
+    let written = fs::read(dst.join("com.race.app.apk")).unwrap();
+    assert!(written == payload_a || written == payload_b);
+    let entries: Vec<_> = fs::read_dir(&dst)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
 
     let _ = fs::remove_dir_all(&dst);
     handle.abort();

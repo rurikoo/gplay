@@ -1,19 +1,24 @@
+use std::fmt;
+use std::io;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::engine::general_purpose::{
     STANDARD_NO_PAD_INDIFFERENT, URL_SAFE_NO_PAD, URL_SAFE_NO_PAD_INDIFFERENT,
 };
 use base64::Engine as _;
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, StreamExt};
 use reqwest::header::{HeaderValue, COOKIE};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, BufWriter};
+use url::Url;
 
 use crate::consts::defaults::DEFAULT_MAX_CONCURRENT_DOWNLOADS;
 use crate::error::{Error as GpapiError, ErrorKind as GpapiErrorKind};
 
 const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Progress callback receiving bytes downloaded so far for one file.
 pub type ProgressCallback = Box<dyn Fn(u64) + Send + Sync>;
@@ -32,13 +37,30 @@ pub struct DownloadFile {
 }
 
 /// Download URLs, integrity hashes, and auth cookies for a package release.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DownloadInfo {
     pub main_apk: Option<DownloadFile>,
     pub splits: Vec<DownloadFile>,
     pub additional_files: Vec<DownloadFile>,
     pub dex_metadata: Option<DownloadFile>,
     pub auth_cookies: Vec<(String, String)>,
+}
+
+impl fmt::Debug for DownloadInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_cookies: Vec<(&str, &str)> = self
+            .auth_cookies
+            .iter()
+            .map(|(k, _)| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("DownloadInfo")
+            .field("main_apk", &self.main_apk)
+            .field("splits", &self.splits)
+            .field("additional_files", &self.additional_files)
+            .field("dex_metadata", &self.dex_metadata)
+            .field("auth_cookies", &redacted_cookies)
+            .finish()
+    }
 }
 
 /// Controls which artifacts [`crate::Gpapi::download`] fetches and how downloads execute.
@@ -180,7 +202,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn build_cookie_header(cookies: &[(String, String)]) -> Result<Option<HeaderValue>, GpapiError> {
+pub(crate) fn build_cookie_header(
+    cookies: &[(String, String)],
+) -> Result<Option<HeaderValue>, GpapiError> {
     if cookies.is_empty() {
         return Ok(None);
     }
@@ -189,7 +213,42 @@ fn build_cookie_header(cookies: &[(String, String)]) -> Result<Option<HeaderValu
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ");
-    Ok(Some(HeaderValue::from_str(&joined)?))
+    let mut header = HeaderValue::from_str(&joined)?;
+    header.set_sensitive(true);
+    Ok(Some(header))
+}
+
+pub(crate) fn validate_download_url(raw_url: &str, has_cookies: bool) -> Result<Url, GpapiError> {
+    let url = Url::parse(raw_url)?;
+    if has_cookies && url.scheme() != "https" {
+        return Err(GpapiError::new(GpapiErrorKind::InvalidResponse));
+    }
+    Ok(url)
+}
+
+enum TransferOutcome {
+    Done,
+    Cancelled,
+}
+
+async fn publish_staged_file(part_path: &Path, final_path: &Path) -> Result<(), GpapiError> {
+    match tokio::fs::hard_link(part_path, final_path).await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(part_path).await;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Err(GpapiError::new(GpapiErrorKind::FileExists))
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if tokio::fs::try_exists(final_path).await? {
+                return Err(GpapiError::new(GpapiErrorKind::FileExists));
+            }
+            tokio::fs::rename(part_path, final_path).await?;
+            Ok(())
+        }
+        Err(err) => Err(GpapiError::from(err)),
+    }
 }
 
 async fn download_single_file(
@@ -199,20 +258,30 @@ async fn download_single_file(
     cookie: Option<&HeaderValue>,
     verify_checksums: bool,
     cb: Option<&DownloadCallback>,
-) -> Result<(), GpapiError> {
+    cancel: &AtomicBool,
+) -> Result<TransferOutcome, GpapiError> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(TransferOutcome::Cancelled);
+    }
+
     validate_path_segment(&file.name)?;
+    let url = validate_download_url(&file.url, cookie.is_some())?;
 
     let final_path = dst_dir.join(&file.name);
     if tokio::fs::try_exists(&final_path).await? {
         return Err(GpapiError::new(GpapiErrorKind::FileExists));
     }
 
-    let mut req = client.get(&file.url);
+    let mut req = client.get(url);
     if let Some(cookie_val) = cookie {
         req = req.header(COOKIE, cookie_val.clone());
     }
 
     let resp = req.send().await?;
+    if cookie.is_some() && resp.url().scheme() != "https" {
+        return Err(GpapiError::new(GpapiErrorKind::InvalidResponse));
+    }
+
     let status = resp.status();
     if !status.is_success() {
         let body = resp.bytes().await.unwrap_or_default();
@@ -232,15 +301,24 @@ async fn download_single_file(
             .map(|len| factory(file.name.clone(), len))
     });
 
-    let part_path = dst_dir.join(format!("{}.part", file.name));
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let part_path = dst_dir.join(format!(".{}.{}.{seq}.part", file.name, std::process::id()));
+    let dest = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .await?;
+
     let transfer = async {
-        let dest = tokio::fs::File::create(&part_path).await?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, dest);
         let mut hasher = FileHasher::from_file(file, verify_checksums);
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(TransferOutcome::Cancelled);
+            }
             let chunk = chunk?;
             hasher.update(&chunk);
             writer.write_all(&chunk).await?;
@@ -252,12 +330,12 @@ async fn download_single_file(
         writer.flush().await?;
         drop(writer);
         hasher.verify()?;
-        tokio::fs::rename(&part_path, &final_path).await?;
-        Ok::<(), GpapiError>(())
+        publish_staged_file(&part_path, &final_path).await?;
+        Ok::<TransferOutcome, GpapiError>(TransferOutcome::Done)
     }
     .await;
 
-    if transfer.is_err() {
+    if !matches!(transfer, Ok(TransferOutcome::Done)) {
         let _ = tokio::fs::remove_file(&part_path).await;
     }
     transfer
@@ -291,8 +369,10 @@ pub(crate) async fn download_package(
     }
     queue.push(main_apk);
 
+    let cookie_header = build_cookie_header(&info.auth_cookies)?;
     for file in &queue {
         validate_path_segment(&file.name)?;
+        validate_download_url(&file.url, cookie_header.is_some())?;
     }
 
     let meta = tokio::fs::metadata(dst_path)
@@ -302,14 +382,12 @@ pub(crate) async fn download_package(
         return Err(GpapiError::new(GpapiErrorKind::DirectoryMissing));
     }
 
-    let cookie_header = build_cookie_header(&info.auth_cookies)?;
-
     let created_subdir = queue.len() > 1;
     let target_dir = if created_subdir {
         let sub = dst_path.join(pkg_name);
         match tokio::fs::create_dir(&sub).await {
             Ok(()) => sub,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(GpapiError::new(GpapiErrorKind::DirectoryExists));
             }
             Err(err) => return Err(GpapiError::from(err)),
@@ -319,29 +397,44 @@ pub(crate) async fn download_package(
     };
 
     let concurrency = options.max_concurrent.max(1);
-    let result: Result<Vec<()>, GpapiError> = stream::iter(queue)
+    let cancel = AtomicBool::new(false);
+    let results: Vec<Result<TransferOutcome, GpapiError>> = stream::iter(queue)
         .map(|file| {
             let target_dir = &target_dir;
             let cookie = cookie_header.as_ref();
+            let cancel = &cancel;
             async move {
-                download_single_file(
+                let res = download_single_file(
                     client,
                     &file,
                     target_dir,
                     cookie,
                     options.verify_checksums,
                     cb,
+                    cancel,
                 )
-                .await
+                .await;
+                if res.is_err() {
+                    cancel.store(true, Ordering::Release);
+                }
+                res
             }
         })
         .buffer_unordered(concurrency)
-        .try_collect()
+        .collect()
         .await;
 
-    if let Err(err) = result {
+    let first_err = results.into_iter().find_map(Result::err);
+    if let Some(err) = first_err {
         if created_subdir {
-            let _ = tokio::fs::remove_dir_all(&target_dir).await;
+            if let Err(rm_err) = tokio::fs::remove_dir_all(&target_dir).await {
+                if rm_err.kind() != io::ErrorKind::NotFound {
+                    return Err(GpapiError::from(io::Error::new(
+                        rm_err.kind(),
+                        format!("{err}; failed to remove {}: {rm_err}", target_dir.display()),
+                    )));
+                }
+            }
         }
         return Err(err);
     }

@@ -166,6 +166,13 @@ enum AuthState {
     },
 }
 
+#[derive(Clone)]
+enum TosState {
+    None,
+    Required(String),
+    AcceptedPendingToc,
+}
+
 pub struct Gpapi {
     locale: String,
     timezone: String,
@@ -175,7 +182,7 @@ pub struct Gpapi {
     auth: AuthState,
     device_config_token: Option<String>,
     device_checkin_consistency_token: Option<String>,
-    tos_token: Option<String>,
+    tos_state: TosState,
     dfe_cookie: Option<String>,
     gsf_id: Option<i64>,
     client: reqwest::Client,
@@ -184,6 +191,11 @@ pub struct Gpapi {
 
 impl fmt::Debug for Gpapi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tos_debug = match &self.tos_state {
+            TosState::None => None,
+            TosState::Required(_) => Some("[REDACTED]"),
+            TosState::AcceptedPendingToc => Some("[ACCEPTED_PENDING_TOC]"),
+        };
         f.debug_struct("Gpapi")
             .field("locale", &self.locale)
             .field("timezone", &self.timezone)
@@ -196,7 +208,7 @@ impl fmt::Debug for Gpapi {
                 "device_checkin_consistency_token",
                 &self.device_checkin_consistency_token,
             )
-            .field("tos_token", &self.tos_token.as_ref().map(|_| "[REDACTED]"))
+            .field("tos_state", &tos_debug)
             .field(
                 "dfe_cookie",
                 &self.dfe_cookie.as_ref().map(|_| "[REDACTED]"),
@@ -210,6 +222,7 @@ impl fmt::Debug for Gpapi {
 fn default_client() -> Result<reqwest::Client, GpapiError> {
     Ok(reqwest::Client::builder()
         .tls_backend_native()
+        .https_only(true)
         .connect_timeout(consts::defaults::DEFAULT_CONNECT_TIMEOUT)
         .read_timeout(consts::defaults::DEFAULT_READ_TIMEOUT)
         .build()?)
@@ -279,7 +292,7 @@ impl Gpapi {
             auth: AuthState::None,
             device_config_token: None,
             device_checkin_consistency_token: None,
-            tos_token: None,
+            tos_state: TosState::None,
             dfe_cookie: None,
             gsf_id: None,
             client,
@@ -822,10 +835,13 @@ impl Gpapi {
             self.dfe_cookie = Some(cookie);
         }
         if toc_response.tos_token.is_some() || toc_response.tos_content.is_some() {
-            self.tos_token = toc_response.tos_token;
+            if let Some(token) = toc_response.tos_token {
+                self.tos_state = TosState::Required(token);
+            }
             return Err(GpapiError::new(GpapiErrorKind::TermsOfService));
         }
         if self.dfe_cookie.is_some() {
+            self.tos_state = TosState::None;
             Ok(())
         } else {
             Err(GpapiError::new(GpapiErrorKind::InvalidResponse))
@@ -834,23 +850,40 @@ impl Gpapi {
 
     /// Accepts the Google Play Terms of Service after [`Self::login`] returns
     /// [`GpapiErrorKind::TermsOfService`], then completes `toc` setup if no DFE cookie was stored.
+    ///
+    /// If `acceptTos` succeeds and the follow-up `toc` request fails, calling `accept_tos` again
+    /// retries `toc` without replaying `acceptTos`.
     pub async fn accept_tos(&mut self) -> Result<Option<AcceptTosResponse>, GpapiError> {
-        let tos_token = self
-            .tos_token
-            .as_deref()
-            .ok_or_else(|| GpapiError::from("ToS token must be set by `toc` call first."))?;
+        let tos_token = match &self.tos_state {
+            TosState::Required(token) => token.clone(),
+            TosState::AcceptedPendingToc => {
+                if self.dfe_cookie.is_none() {
+                    self.toc().await?;
+                } else {
+                    self.tos_state = TosState::None;
+                }
+                return Ok(None);
+            }
+            TosState::None => {
+                return Err(GpapiError::from(
+                    "ToS token must be set by `toc` call first.",
+                ));
+            }
+        };
 
-        let form_body = form_encode(&[("tost", tos_token), ("toscme", "false")]);
+        let form_body = form_encode(&[("tost", tos_token.as_str()), ("toscme", "false")]);
         let mut headers = self.default_headers()?;
         headers.insert(CONTENT_TYPE, FORM_CONTENT_TYPE);
 
         let resp = self
             .execute_request("acceptTos", &[], Some(form_body.into_bytes()), headers)
             .await?;
-        self.tos_token = None;
+        self.tos_state = TosState::AcceptedPendingToc;
 
         if self.dfe_cookie.is_none() {
             self.toc().await?;
+        } else {
+            self.tos_state = TosState::None;
         }
         Ok(resp.payload.and_then(|p| p.accept_tos_response))
     }
